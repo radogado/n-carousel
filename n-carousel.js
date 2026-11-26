@@ -669,13 +669,18 @@
       const wrapper = getCarousel(el);
       const shouldAdjustHeight =
         new_height !== false && new_height !== null && new_height !== undefined;
+      const customDuration =
+        wrapper.dataset.duration !== undefined
+          ? parseFloat(wrapper.dataset.duration) * 1000
+          : NaN;
       const targetX = getScroll(el).x + distanceX;
       const targetY = getScroll(el).y + distanceY;
       if (
         !!wrapper.nextSlideInstant ||
         !wrapper.dataset.ready ||
         prefersReducedMotion() ||
-        wrapper.matches(".n-carousel--instant")
+        wrapper.matches(".n-carousel--instant") ||
+        (Number.isFinite(customDuration) && customDuration <= 0)
       ) {
         scrollTo(el, targetX, targetY);
         if (shouldAdjustHeight) el.style.height = `${new_height}px`;
@@ -685,6 +690,46 @@
         return;
       }
       observersOff(el);
+      const startX = el.scrollLeft;
+      const startY = el.scrollTop;
+      const hasScroll = Math.abs(distanceX) >= 1 || Math.abs(distanceY) >= 1;
+      if (Number.isFinite(customDuration) && customDuration > 0) {
+        const startH = shouldAdjustHeight
+          ? old_height || el.offsetHeight
+          : 0;
+        const deltaH = shouldAdjustHeight ? new_height - startH : 0;
+        if (shouldAdjustHeight) {
+          el.style.transition = "none";
+          if (isVertical(el) && isAutoHeight(el)) {
+            el.style.setProperty("--subpixel-compensation", 0);
+          }
+        }
+        const t0 = performance.now();
+        const step = (now) => {
+          const t = Math.min(1, (now - t0) / customDuration);
+          const ease = -(Math.cos(Math.PI * t) - 1) / 2;
+          if (hasScroll) {
+            scrollTo(el, startX + distanceX * ease, startY + distanceY * ease);
+          }
+          if (shouldAdjustHeight) {
+            el.style.height = `${startH + deltaH * ease}px`;
+          }
+          if (t < 1) {
+            window.requestAnimationFrame(step);
+          } else {
+            if (shouldAdjustHeight) {
+              el.style.transition = "";
+              el.style.height = `${new_height}px`;
+            }
+            el._ncIgnoreStaleScrollEnd = false;
+            scrollTo(el, targetX, targetY);
+            updateCarousel(el);
+            resolve(el);
+          }
+        };
+        window.requestAnimationFrame(step);
+        return;
+      }
       if (shouldAdjustHeight) {
         if (!el.style.height && old_height) {
           el.style.height = `${old_height}px`;
@@ -697,9 +742,6 @@
       } else if (!isVertical(el)) {
         el.style.height = "";
       }
-      const startX = el.scrollLeft;
-      const startY = el.scrollTop;
-      const hasScroll = Math.abs(distanceX) >= 1 || Math.abs(distanceY) >= 1;
       if (hasScroll) {
         el.scrollTo({ left: targetX, top: targetY, behavior: "smooth" });
       }
