@@ -141,14 +141,49 @@
       }
     });
   };
-  // Endless mode reorders slides in the DOM - keep a stable logical index per slide (JS-only).
-  const stampOriginalSlideIndices = (carouselContent) => {
-    if (!carouselContent) return;
-    [...carouselContent.children].forEach((slide, i) => {
-      if (!slide) return;
-      // Internal-only index; avoid data-* since it's not meant for CSS/DOM APIs.
-      if (slide._ncIndex === undefined) slide._ncIndex = i;
-    });
+  const supportsSiblingCount =
+    typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("order: sibling-count()");
+  const getNearestVisualIndex = (content, vert) => {
+    const pos = vert ? content.scrollTop : Math.abs(scrollStartX(content));
+    const kids = content.children;
+    let hasLayout = false;
+    for (let i = 0; i < kids.length; i++) {
+      if ((vert ? kids[i].offsetTop : kids[i].offsetLeft) > 0) {
+        hasLayout = true;
+        break;
+      }
+    }
+    if (!hasLayout) return -1;
+    let best = 0;
+    let min = Infinity;
+    for (let i = 0; i < kids.length; i++) {
+      const d = Math.abs(pos - (vert ? kids[i].offsetTop : kids[i].offsetLeft));
+      if (d < min) {
+        min = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+  const syncEndlessOrder = (el, activeSlide, index) => {
+    if (!isEndless(el)) {
+      el.style.removeProperty("--current");
+      return;
+    }
+    if (!supportsSiblingCount) {
+      el.style.setProperty("--children-count", el.children.length);
+    }
+    const vert = isVertical(el);
+    const before = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
+    el.style.setProperty("--current", index);
+    const after = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
+    if (after !== before) {
+      const prevSnap = el.style.scrollSnapType;
+      el.style.scrollSnapType = "none";
+      if (vert) el.scrollTop += after - before;
+      else el.scrollLeft += after - before;
+      el.style.scrollSnapType = prevSnap;
+    }
   };
   const clearSlidingLocks = (node) => {
     let cur = node;
@@ -484,10 +519,7 @@
   // Save a stable "logical" slide index (works for endless because slides get re-ordered).
   const snapLogicalIndex = (content) => {
     if (!content) return null;
-    stampOriginalSlideIndices(content);
-    const active = content.querySelector(":scope > [aria-current]");
-    const logical =
-      active && Number.isFinite(active._ncIndex) ? active._ncIndex : getIndexReal(content);
+    const logical = getIndexReal(content);
     return Number.isFinite(logical) ? logical : null;
   };
   const snapToProp = (content, prop) => {
@@ -498,40 +530,15 @@
   };
   const restoreLogicalAfterLayout = (content, logicalIndex, clearProp) => {
     if (!content || !Number.isFinite(logicalIndex)) return;
-    // Fullscreen/overlay toggles can change sizes mid-frame. Wait for layout to settle.
     window.requestAnimationFrame(() =>
       window.requestAnimationFrame(() => {
-        // Restore any endless-mode displaced slides FIRST so offsetLeft is computed against
-        // the final stable DOM. This prevents an off-by-one when the active slide was at an
-        // edge (e.g. last slide) and slide 0 was displaced as a data-last clone — if we
-        // scrolled to that displaced offset, scroll-snap can latch onto the wrong
-        // slide on browsers without native scrollend (scroll debounce fallback path).
-        content.querySelectorAll(":scope > [data-first]").forEach((el2) => {
-          content.append(content.firstElementChild);
-          delete el2.dataset.first;
-        });
-        content.querySelectorAll(":scope > [data-last]").forEach((el2) => {
-          content.prepend(content.lastElementChild);
-          delete el2.dataset.last;
-        });
-        stampOriginalSlideIndices(content);
-        const target =
-          [...content.children].find(
-            (s) => s && Number.isFinite(s._ncIndex) && s._ncIndex === logicalIndex
-          ) || content.children[logicalIndex];
+        const target = content.children[logicalIndex];
         if (!target) return;
-        // x is now a valid snap point in the restored DOM — no need to disable scroll-snap.
         content.scrollLeft = target.offsetLeft || 0;
         content.scrollTop = verticalScrollTarget(content, target);
-        // forced=true: bypasses the early-return guard (same aria-current slide) and skips
-        // the endless-mode scrollTo since displacement is already resolved above.
         updateCarousel(content, true);
         const w = getCarousel(content);
-        if (
-          w &&
-          (w.classList.contains("n-carousel--overlay") ||
-            w === document.fullscreenElement)
-        ) {
+        if (w && (w.classList.contains("n-carousel--overlay") || w === document.fullscreenElement)) {
           clearSlidingLocks(w);
         }
         if (clearProp) delete content[clearProp];
@@ -590,7 +597,6 @@
       firstFocusableElement.focus();
     }
   };
-  const inOutSine = (n) => (1 - Math.cos(Math.PI * n)) / 2;
   const paddingX = (el) =>
     parseInt(getComputedStyle(el).paddingInlineStart) * 2;
   const paddingY = (el) => parseInt(getComputedStyle(el).paddingBlockStart) * 2;
@@ -628,82 +634,53 @@
     old_height = false
   ) =>
     new Promise((resolve) => {
-      // Thanks https://stackoverflow.com/posts/46604409/revisions
-      let wrapper = getCarousel(el);
+      const wrapper = getCarousel(el);
       const shouldAdjustHeight =
         new_height !== false && new_height !== null && new_height !== undefined;
+      const targetX = getScroll(el).x + distanceX;
+      const targetY = getScroll(el).y + distanceY;
       if (
         !!wrapper.nextSlideInstant ||
         !wrapper.dataset.ready ||
         prefersReducedMotion() ||
         wrapper.matches(".n-carousel--instant")
       ) {
-        scrollTo(el, getScroll(el).x + distanceX, getScroll(el).y + distanceY);
-        if (shouldAdjustHeight) {
-          el.style.height = `${new_height}px`;
-        }
+        scrollTo(el, targetX, targetY);
+        if (shouldAdjustHeight) el.style.height = `${new_height}px`;
         delete wrapper.nextSlideInstant;
         updateCarousel(el);
         resolve(el);
         return;
       }
       observersOff(el);
-      let scroll_changing = true;
-      if (distanceX === 0 && distanceY === 0) {
-        scroll_changing = false;
-      }
-    if (shouldAdjustHeight) {
-        el.style.height = `${old_height}px`;
+      if (shouldAdjustHeight) {
+        if (!el.style.height && old_height) {
+          el.style.height = `${old_height}px`;
+          el.offsetHeight; // Force reflow so CSS height transition animates from current px height
+        }
+        el.style.height = `${new_height}px`;
         if (isVertical(el) && isAutoHeight(el)) {
           el.style.setProperty("--subpixel-compensation", 0);
         }
-      } else {
-        if (!isVertical(el)) {
+      } else if (!isVertical(el)) {
         el.style.height = "";
-        }
       }
-      var startx = getScroll(el).x;
-      var starty = getScroll(el).y;
-      var starth = parseInt(el.style.height);
-      if (!Number.isFinite(starth)) starth = 0;
-      var distanceH = shouldAdjustHeight ? new_height - starth : 0;
-      var duration =
-        parseFloat(el.parentNode.dataset.duration) * 1000 || default_duration;
-      var start = null;
-      var end = null;
-      let startAnim = (timeStamp) => {
-        start = timeStamp;
-        end = start + duration;
-        draw(timeStamp);
+      if (distanceX !== 0 || distanceY !== 0) {
+        el.scrollTo({ left: targetX, top: targetY, behavior: "smooth" });
+      }
+      let done = false;
+      const onDone = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(fallback);
+        unbind();
+        scrollTo(el, targetX, targetY);
+        if (shouldAdjustHeight) el.style.height = `${new_height}px`;
+        updateCarousel(el);
+        resolve(el);
       };
-      let draw = (now) => {
-        if (now - start >= duration) {
-          // sliding ends
-          window.requestAnimationFrame(() => {
-            scrollTo(el, startx + distanceX, starty + distanceY);
-        if (shouldAdjustHeight) {
-          el.style.height = `${new_height}px`;
-            }
-            updateCarousel(el);
-          });
-          resolve(el);
-          return;
-        }
-        var p = (now - start) / duration;
-        var val = inOutSine(p);
-        var x = startx + distanceX * val;
-        var y = starty + distanceY * val;
-        if (scroll_changing) {
-          scrollTo(el, x, y);
-        }
-      if (shouldAdjustHeight) {
-          window.requestAnimationFrame(() => {
-            el.style.height = `${starth + distanceH * val}px`;
-          }); // Timeout because Safari can't do scroll and height at once
-        }
-        requestAnimationFrame(draw);
-      };
-      requestAnimationFrame(startAnim);
+      const unbind = bindScrollEnd(el, onDone);
+      const fallback = setTimeout(onDone, slidingDurationMs(wrapper));
     });
   const updateCarousel = (el, forced = false) => {
     // Forced means never skip unnecessary update
@@ -745,14 +722,19 @@
       // Keep existing values, don't recalculate scroll positions
       // This prevents parent disruption during overlay fullscreen toggle
     } else {
-      el.dataset.x = Math.abs(
-        Math.round(scrollStartX(el) / cw)
-      );
-      el.dataset.y = Math.abs(
-        isFixedHeightVertical(el)
-          ? getVerticalIndexFromScroll(el)
-          : Math.round(el.scrollTop / ch)
-      );
+      const visIdx = isEndless(el) ? getNearestVisualIndex(el, isVertical(el)) : -1;
+      el.dataset.x =
+        visIdx >= 0 && !isVertical(el)
+          ? visIdx
+          : Math.abs(Math.round(scrollStartX(el) / cw));
+      el.dataset.y =
+        visIdx >= 0 && isVertical(el)
+          ? visIdx
+          : Math.abs(
+              isFixedHeightVertical(el)
+                ? getVerticalIndexFromScroll(el)
+                : Math.round(el.scrollTop / ch)
+            );
     }
     // When inline
     if (el.dataset.x === "NaN") {
@@ -788,11 +770,7 @@
         // index-button state set before the scroll started.
         const index = getControl(getCarousel(el), ".n-carousel__index");
         if (index) {
-          const logicalIndex =
-            isEndless(el) && Number.isFinite(active_slide._ncIndex)
-              ? active_slide._ncIndex
-              : active_index;
-          setIndexControlActive(index, logicalIndex);
+          setIndexControlActive(index, active_index);
         }
         el.dataset.x = saved_x;
         el.dataset.y = saved_y;
@@ -815,37 +793,9 @@
         if (n !== active_slide) n.removeAttribute("aria-current");
       });
     }
-    stampOriginalSlideIndices(el);
-    // While fullscreen is active, keep the restore snapshot aligned with the *current* slide.
-    // Without this, entering fullscreen on slide N, navigating to M, then exiting would restore N.
-    if (
-      active_slide && Number.isFinite(active_slide._ncIndex) &&
-      isWrapperFullscreen
-    ) {
-      el._fsSnapLogical = active_slide._ncIndex;
-    }
-    // While overlay is active, keep a snapshot aligned with the *current* slide.
-    // This lets overlay close restore the currently viewed slide (same principle as fullscreen).
-    if (
-      active_slide && Number.isFinite(active_slide._ncIndex) &&
-      isWrapperOverlay
-    ) {
-      el._ovSnapLogical = active_slide._ncIndex;
-    }
+    if (isWrapperFullscreen) el._fsSnapLogical = active_index;
+    if (isWrapperOverlay) el._ovSnapLogical = active_index;
     var active_index_real = (el.dataset.x = el.dataset.y = getIndexReal(el));
-    // Endless carousel
-    const restoreDisplacedSlides = (el) => {
-      el.querySelectorAll(":scope > [data-first]").forEach((el2) => {
-        el.append(el.firstElementChild);
-        delete el2.dataset.first;
-        active_index--;
-      });
-      el.querySelectorAll(":scope > [data-last]").forEach((el2) => {
-        el.prepend(el.lastElementChild);
-        delete el2.dataset.last;
-        active_index++;
-      });
-    };
     // Only set data-sliding if we're actually changing slides or forced update
     // This prevents flashing when updateCarousel is called multiple times for the same slide
     // Never set data-sliding on overlay carousels that are in fullscreen (they need to be clickable)
@@ -861,85 +811,8 @@
       // Ensure data-sliding is cleared for overlay in fullscreen
       clearSliding(wrapper);
     }
-    if (isEndless(el) && !forced) {
-      if (active_index === 0) {
-        if (!active_slide.dataset.first) {
-          // Move the last one to the front as [data-first]
-          if (el.lastElementChild.dataset.last) {
-            delete el.lastElementChild.dataset.last;
-            active_index_real = 1;
-          } else {
-            el.lastElementChild.dataset.first = true;
-          }
-          el.prepend(el.lastElementChild);
-          active_index = 1;
-        } else {
-          // Landed on fake first slide. Move it to the back, remove its [data-first] and move the first one to the back as [data-last]
-          delete el.firstElementChild.dataset.first;
-          el.append(el.firstElementChild);
-          el.firstElementChild.dataset.last = true;
-          el.append(el.firstElementChild);
-          active_index_real = el.children.length - 1;
-          active_index = el.children.length - 2;
-        }
-      } else {
-        if (active_index === el.children.length - 1) {
-          if (!active_slide.dataset.last) {
-            // Move the first one to the back as [data-last]
-            if (el.firstElementChild.dataset.first) {
-              delete el.firstElementChild.dataset.first;
-              active_index_real = el.children.length - 2;
-            } else {
-              el.firstElementChild.dataset.last = true;
-            }
-            el.append(el.firstElementChild);
-            active_index = el.children.length - 2;
-          } else {
-            // Landed on fake last slide. Move it to the front, remove its [data-last] and move the last one to the front as [data-first]
-            delete el.lastElementChild.dataset.last;
-            el.prepend(el.lastElementChild);
-            el.lastElementChild.dataset.first = true;
-            el.prepend(el.lastElementChild);
-            active_index_real = 0;
-            active_index = 1;
-          }
-        } else {
-          // Middle slide
-          restoreDisplacedSlides(el);
-          let activeSlide = el.querySelector(":scope > [aria-current]");
-          active_index_real = activeSlide
-            ? Math.max(
-                0,
-                Array.prototype.indexOf.call(el.children, activeSlide)
-              )
-            : 0; // Fixes position when sliding to/from first slide; max because of FF returning -1
-        }
-      }
-      const updateScroll = () => {
-        el.dataset.x = el.dataset.y = active_index_real;
-        let scroll_x = cw * active_index;
-        let scroll_y = ch * active_index;
-        el.scroll_x = scroll_x;
-        el.scroll_y = scroll_y;
-        scrollTo(el, scroll_x, scroll_y); // First element size, because when Peeking, it differs from carousel size
-        delete el.scroll_x;
-        delete el.scroll_y;
-      };
-      if (isVertical(el) && isAutoHeight(el)) {
-        window.requestAnimationFrame(() => {
-          // Causes blinking, but needed for vertical auto height endless
-          updateScroll();
-        });
-      } else {
-        updateScroll();
-      }
-    } else {
-      // Check and restore dynamically disabled endless option
-      restoreDisplacedSlides(el);
-      let activeSlide = el.querySelector(":scope > [aria-current]");
-      active_index_real = activeSlide
-        ? Math.max(0, Array.prototype.indexOf.call(el.children, activeSlide))
-        : 0; // Fixes position when sliding to/from first slide; max because of FF returning -1
+    if (!forced) {
+      syncEndlessOrder(el, active_slide, active_index_real);
     }
     active_slide.style.height = "";
     wrapper.style.setProperty(
@@ -1036,9 +909,10 @@
       }
     });
     if (/--vertical.*--auto-height/.test(wrapper.classList)) {
-      // Undo jump to wrong slide when sliding to the last one
-      // Note: In fullscreen/overlay mode, isAutoHeight returns false, so this won't execute
-      el.scrollTop = el.offsetHeight * active_index_real;
+      el.scrollTop =
+        isEndless(el) && (active_slide.offsetTop > 0 || el.children[0]?.offsetTop > 0)
+          ? active_slide.offsetTop
+          : el.offsetHeight * active_index_real;
     }
     window.requestAnimationFrame(() => {
       observersOn(el);
@@ -1197,21 +1071,28 @@
     if (isVertical(el)) {
       const target = el.children[index];
       if (!target) return;
+      const useOffset =
+        isFixedHeightVertical(el) ||
+        (isEndless(el) && (target.offsetTop > 0 || el.children[0]?.offsetTop > 0));
       slide(
         el,
         0,
-        isFixedHeightVertical(el)
+        useOffset
           ? verticalScrollTarget(el, target) - el.scrollTop
           : ceilingHeight(target) * index - el.scrollTop,
         index
       );
     } else {
-      let width = Math.ceil(
-        parseFloat(getComputedStyle(el.children[index]).width)
-      );
-      let new_offset = isRTL(el)
-        ? Math.abs(scrollStartX(el)) - width * index
-        : width * index - scrollStartX(el);
+      const target = el.children[index];
+      if (!target) return;
+      const width = Math.ceil(parseFloat(getComputedStyle(target).width));
+      const useOffset =
+        isEndless(el) && !isRTL(el) && (target.offsetLeft > 0 || el.children[0]?.offsetLeft > 0);
+      const new_offset = useOffset
+        ? target.offsetLeft - scrollStartX(el)
+        : isRTL(el)
+          ? Math.abs(scrollStartX(el)) - width * index
+          : width * index - scrollStartX(el);
       slide(el, new_offset, 0, index);
     }
   };
@@ -1286,30 +1167,32 @@
         el
       );
       if (logical_index < 0) return;
-      let new_index = logical_index;
-      if (isEndless(carousel)) {
-        // Map logical index button -> current DOM index of that original slide.
-        // This avoids off-by-one errors near the edges when slides are displaced.
-        stampOriginalSlideIndices(carousel);
-        const targetSlide = [...carousel.children].find(
-          (s) => s && Number.isFinite(s._ncIndex) && s._ncIndex === logical_index
-        );
-        if (targetSlide) {
-          new_index = Array.prototype.indexOf.call(carousel.children, targetSlide);
-        }
-      }
       if (
         wrapper.classList.contains("n-carousel--inline") &&
         !isModal(carousel)
       ) {
-        // Opening an inline carousel
         wrapper.nextSlideInstant = true;
-        // We intentionally open to a *new* index below, so skip the overlay restore here.
         openModal(carousel, true, logical_index);
       } else {
+        if (isEndless(carousel) && logical_index !== getIndexReal(carousel)) {
+          const cur = carousel.querySelector(":scope > [aria-current]");
+          if (cur) {
+            const vert = isVertical(carousel);
+            const before = vert ? cur.offsetTop : cur.offsetLeft;
+            carousel.style.removeProperty("--current");
+            const after = vert ? cur.offsetTop : cur.offsetLeft;
+            if (after !== before) {
+              const prevSnap = carousel.style.scrollSnapType;
+              carousel.style.scrollSnapType = "none";
+              if (vert) carousel.scrollTop += after - before;
+              else carousel.scrollLeft += after - before;
+              carousel.style.scrollSnapType = prevSnap;
+            }
+          }
+        }
         setIndexControlActive(indexParent, logical_index);
         window.requestAnimationFrame(() => {
-          slideTo(carousel, new_index);
+          slideTo(carousel, logical_index);
         });
       }
       return false;
@@ -1370,13 +1253,9 @@
       }
 
       const slideEl = toDirectChild(img, content);
-      // Endless reorders slides in the DOM, so prefer stable logical index when available.
-      stampOriginalSlideIndices(content);
-      const idxDom = slideEl
+      const idxLogical = slideEl
         ? Array.prototype.indexOf.call(content.children, slideEl)
         : getIndexReal(content);
-      const idxLogical =
-        slideEl && Number.isFinite(slideEl._ncIndex) ? slideEl._ncIndex : idxDom;
       // Open overlay to the clicked/active slide.
       openModal(content, true, idxLogical);
     });
@@ -2019,8 +1898,6 @@
       if (!content) {
         return;
       }
-      // Stamp original indices before any endless-mode DOM shuffling can occur.
-      stampOriginalSlideIndices(content);
       if (!!previous) {
         previous.onclick = slidePreviousEvent;
       }
