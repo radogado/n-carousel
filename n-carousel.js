@@ -166,14 +166,29 @@
     return best;
   };
   const syncEndlessOrder = (el, activeSlide, index) => {
+    const vert = isVertical(el);
     if (!isEndless(el)) {
-      el.style.removeProperty("--current");
-      return;
+      if (el.style.getPropertyValue("--current") !== "" && activeSlide) {
+        const before = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
+        el.style.removeProperty("--current");
+        const after = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
+        if (after !== before) {
+          const prevSnap = el.style.scrollSnapType;
+          el.style.scrollSnapType = "none";
+          if (vert) el.scrollTop += after - before;
+          else el.scrollLeft += after - before;
+          el.style.scrollSnapType = prevSnap;
+          el._ncIgnoreStaleScrollEnd = true;
+          return true;
+        }
+      } else {
+        el.style.removeProperty("--current");
+      }
+      return false;
     }
     if (!supportsSiblingCount) {
       el.style.setProperty("--children-count", el.children.length);
     }
-    const vert = isVertical(el);
     const before = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
     el.style.setProperty("--current", index);
     const after = vert ? activeSlide.offsetTop : activeSlide.offsetLeft;
@@ -183,7 +198,10 @@
       if (vert) el.scrollTop += after - before;
       else el.scrollLeft += after - before;
       el.style.scrollSnapType = prevSnap;
+      el._ncIgnoreStaleScrollEnd = true;
+      return true;
     }
+    return false;
   };
   const clearSlidingLocks = (node) => {
     let cur = node;
@@ -249,7 +267,11 @@
             old_height = new_height = carousel.offsetHeight;
           }
           carousel.scrollTop = scroll_offset;
-          offset_y = index * new_height - carousel.scrollTop;
+          const visIndex =
+            isEndless(carousel) && old_height > 0
+              ? Math.round(slide.offsetTop / old_height)
+              : index;
+          offset_y = visIndex * new_height - carousel.scrollTop;
         } else {
           new_height = Math.round(nextSlideHeight(slide));
           // For horizontal auto-height with peeking, use updateCarousel instead of manual animation
@@ -273,9 +295,15 @@
           }
           // Calculate the correct horizontal offset to reach the target slide
           let width = Math.ceil(parseFloat(getComputedStyle(slide).width));
-          offset_x = isRTL(carousel)
-            ? Math.abs(scrollStartX(carousel)) - width * index
-            : width * index - scrollStartX(carousel);
+          const useOffset =
+            isEndless(carousel) &&
+            !isRTL(carousel) &&
+            (slide.offsetLeft > 0 || carousel.children[0]?.offsetLeft > 0);
+          offset_x = useOffset
+            ? slide.offsetLeft - scrollStartX(carousel)
+            : isRTL(carousel)
+              ? Math.abs(scrollStartX(carousel)) - width * index
+              : width * index - scrollStartX(carousel);
         }
         const heightChanged = old_height !== new_height;
         const targetHeight = heightChanged ? new_height : false;
@@ -486,6 +514,10 @@
     return index;
   };
   const getScrollEndSlideIndex = (carousel, carouselStyle) => {
+    if (isEndless(carousel)) {
+      const visIdx = getNearestVisualIndex(carousel, isVertical(carousel));
+      if (visIdx >= 0) return visIdx;
+    }
     let index;
     if (isVertical(carousel)) {
       if (isAutoHeight(carousel)) {
@@ -665,13 +697,17 @@
       } else if (!isVertical(el)) {
         el.style.height = "";
       }
-      if (distanceX !== 0 || distanceY !== 0) {
+      const startX = el.scrollLeft;
+      const startY = el.scrollTop;
+      const hasScroll = Math.abs(distanceX) >= 1 || Math.abs(distanceY) >= 1;
+      if (hasScroll) {
         el.scrollTo({ left: targetX, top: targetY, behavior: "smooth" });
       }
       let done = false;
       const onDone = () => {
         if (done) return;
         done = true;
+        el._ncIgnoreStaleScrollEnd = false;
         clearTimeout(fallback);
         unbind();
         scrollTo(el, targetX, targetY);
@@ -679,8 +715,23 @@
         updateCarousel(el);
         resolve(el);
       };
-      const unbind = bindScrollEnd(el, onDone);
-      const fallback = setTimeout(onDone, slidingDurationMs(wrapper));
+      const onScrollEnd = () => {
+        if (
+          el._ncIgnoreStaleScrollEnd &&
+          hasScroll &&
+          Math.abs(el.scrollLeft - startX) < 2 &&
+          Math.abs(el.scrollTop - startY) < 2
+        ) {
+          el._ncIgnoreStaleScrollEnd = false;
+          return;
+        }
+        onDone();
+      };
+      const unbind = hasScroll ? bindScrollEnd(el, onScrollEnd) : () => {};
+      const fallback = setTimeout(
+        onDone,
+        hasScroll ? slidingDurationMs(wrapper) : shouldAdjustHeight ? 320 : 0
+      );
     });
   const updateCarousel = (el, forced = false) => {
     // Forced means never skip unnecessary update
@@ -811,8 +862,9 @@
       // Ensure data-sliding is cleared for overlay in fullscreen
       clearSliding(wrapper);
     }
-    if (!forced) {
-      syncEndlessOrder(el, active_slide, active_index_real);
+    let compensated = false;
+    if (!shouldSkipScrollCalc) {
+      compensated = syncEndlessOrder(el, active_slide, active_index_real);
     }
     active_slide.style.height = "";
     wrapper.style.setProperty(
@@ -915,10 +967,18 @@
           : el.offsetHeight * active_index_real;
     }
     window.requestAnimationFrame(() => {
-      observersOn(el);
+      if (compensated) {
+        window.requestAnimationFrame(() => {
+          if (!isSliding(wrapper)) el._ncIgnoreStaleScrollEnd = false;
+          observersOn(el);
+        });
+      } else {
+        observersOn(el);
+      }
     });
   };
   const finishVerticalProgrammaticScroll = (el, snap) => {
+    el._ncIgnoreStaleScrollEnd = false;
     el.style.scrollSnapType = snap || "";
     delete el.dataset.next;
     updateCarousel(el);
@@ -927,12 +987,17 @@
   const scrollVerticalProgrammaticTo = (el, y, smooth) => {
     const snap = el.style.scrollSnapType;
     el.style.scrollSnapType = "none";
-    if (!smooth) {
+    const startY = el.scrollTop;
+    if (!smooth || Math.abs(y - startY) < 1) {
       scrollTo(el, el.scrollLeft, y);
       finishVerticalProgrammaticScroll(el, snap);
       return;
     }
     const unbind = bindScrollEnd(el, () => {
+      if (el._ncIgnoreStaleScrollEnd && Math.abs(el.scrollTop - startY) < 2) {
+        el._ncIgnoreStaleScrollEnd = false;
+        return;
+      }
       unbind();
       finishVerticalProgrammaticScroll(el, snap);
     });
@@ -957,6 +1022,7 @@
     }
   };
   const finishHorizontalProgrammaticScroll = (el) => {
+    el._ncIgnoreStaleScrollEnd = false;
     clearHorizontalProgrammaticScroll(el);
     if (!el.parentNode) return;
     updateCarousel(el);
@@ -972,13 +1038,27 @@
       });
       return;
     }
+    const startX = el.scrollLeft;
+    const startY = el.scrollTop;
     let finished = false;
     const finish = () => {
       if (finished) return;
       finished = true;
       finishHorizontalProgrammaticScroll(el);
     };
-    el._ncProgrammaticScrollUnbind = bindScrollEnd(el, finish);
+    const onScrollEnd = () => {
+      if (
+        el._ncIgnoreStaleScrollEnd &&
+        (Math.abs(x - startX) >= 2 || Math.abs(y - startY) >= 2) &&
+        Math.abs(el.scrollLeft - startX) < 2 &&
+        Math.abs(el.scrollTop - startY) < 2
+      ) {
+        el._ncIgnoreStaleScrollEnd = false;
+        return;
+      }
+      finish();
+    };
+    el._ncProgrammaticScrollUnbind = bindScrollEnd(el, onScrollEnd);
     el._ncProgrammaticScrollTimer = setTimeout(
       finish,
       slidingDurationMs(el.parentNode)
@@ -1013,7 +1093,11 @@
         scrollTo(el, old_scroll_left + paddingX(el) / 2, old_scroll_top); // iPad bug
         scrollTo(el, old_scroll_left, old_scroll_top);
         if (isVertical(el)) {
-          offsetY = offsetY - index * old_height + index * new_height;
+          const visIndex =
+            isEndless(el) && old_height > 0
+              ? Math.round(targetSlide.offsetTop / old_height)
+              : index;
+          offsetY = offsetY - visIndex * old_height + visIndex * new_height;
         }
         window.requestAnimationFrame(() => {
           scrollAnimate(
@@ -1174,26 +1258,9 @@
         wrapper.nextSlideInstant = true;
         openModal(carousel, true, logical_index);
       } else {
-        if (isEndless(carousel) && logical_index !== getIndexReal(carousel)) {
-          const cur = carousel.querySelector(":scope > [aria-current]");
-          if (cur) {
-            const vert = isVertical(carousel);
-            const before = vert ? cur.offsetTop : cur.offsetLeft;
-            carousel.style.removeProperty("--current");
-            const after = vert ? cur.offsetTop : cur.offsetLeft;
-            if (after !== before) {
-              const prevSnap = carousel.style.scrollSnapType;
-              carousel.style.scrollSnapType = "none";
-              if (vert) carousel.scrollTop += after - before;
-              else carousel.scrollLeft += after - before;
-              carousel.style.scrollSnapType = prevSnap;
-            }
-          }
-        }
+        if (isSliding(wrapper)) return false;
         setIndexControlActive(indexParent, logical_index);
-        window.requestAnimationFrame(() => {
-          slideTo(carousel, logical_index);
-        });
+        slideTo(carousel, logical_index);
       }
       return false;
     }
@@ -1673,12 +1740,21 @@
           );
         }
         let offset = getIndexReal(carousel);
+        const activeSlide = carousel.children[offset];
         if (carousel.firstElementChild) {
-          scrollTo(
-            carousel,
-            offset * ceilingWidth(carousel.firstElementChild),
-            offset * ceilingHeight(carousel.firstElementChild)
-          );
+          if (isEndless(carousel) && activeSlide && !isRTL(carousel)) {
+            scrollTo(
+              carousel,
+              isVertical(carousel) ? 0 : activeSlide.offsetLeft,
+              isVertical(carousel) ? verticalScrollTarget(carousel, activeSlide) : 0
+            );
+          } else {
+            scrollTo(
+              carousel,
+              offset * ceilingWidth(carousel.firstElementChild),
+              offset * ceilingHeight(carousel.firstElementChild)
+            );
+          }
         }
       });
     }
@@ -1763,11 +1839,14 @@
       el._ncScrollEndUnbind = bindScrollEnd(el, scrollEndAction);
       if (!("onscrollend" in window) && isEndless(el)) {
         // Fix for browsers without native scrollend losing parts of the edge slide
-        scrollTo(
-          el,
-          el.offsetWidth * getIndexReal(el),
-          el.offsetHeight * getIndexReal(el)
-        );
+        const activeSlide = el.children[getIndexReal(el)];
+        if (activeSlide && !isRTL(el)) {
+          scrollTo(
+            el,
+            isVertical(el) ? 0 : activeSlide.offsetLeft,
+            isVertical(el) ? verticalScrollTarget(el, activeSlide) : 0
+          );
+        }
       }
     });
   };
@@ -1828,6 +1907,32 @@
       });
     });
   });
+  const syncAutoSlide = (el, content) => {
+    if (!el || !content) return;
+    clearTimeout(content.nCarouselTimeout);
+    content.nCarouselTimeout = null;
+    if (el.matches(".n-carousel--auto-slide")) {
+      const auto_delay =
+        (parseFloat(el.dataset.interval) * 1000 || default_interval) +
+        (parseFloat(el.dataset.duration) * 1000 || default_duration);
+      const carouselTimeout = () => {
+        if (isElementInViewport(content)) {
+          slideNext(content);
+        }
+        content.nCarouselTimeout = setTimeout(carouselTimeout, auto_delay);
+      };
+      content.nCarouselTimeout = setTimeout(
+        carouselTimeout,
+        parseFloat(el.dataset.interval) * 1000 || default_interval
+      );
+      if (!content._ncAutoSlideBound) {
+        content._ncAutoSlideBound = true;
+        content.addEventListener("pointerenter", () =>
+          clearTimeout(content.nCarouselTimeout)
+        );
+      }
+    }
+  };
   const mutation_observer = new MutationObserver((mutations) => {
     for (let mutation of mutations) {
       if (
@@ -1840,7 +1945,40 @@
         );
         // Skip if there's any overlay descendant
         if (carousel && !hasOverlayDescendant(carousel)) {
+          const wrapper = mutation.target;
+          const activeSlide =
+            carousel.querySelector(":scope > [aria-current]") ||
+            carousel.children[0];
+          const activeIndex = activeSlide
+            ? Array.prototype.indexOf.call(carousel.children, activeSlide)
+            : 0;
           updateObserver(carousel);
+          if (isAutoHeight(carousel)) {
+            autoHeightObserver.observe(carousel);
+            clearAutoHeightLock(carousel);
+            lockAutoHeight(carousel, activeSlide);
+          } else {
+            autoHeightObserver.unobserve(carousel);
+            clearAutoHeightLock(carousel);
+            carousel.style.height = "";
+          }
+          syncAutoSlide(wrapper, carousel);
+          syncEndlessOrder(carousel, activeSlide, activeIndex);
+          if (activeSlide) {
+            const prevSnap = carousel.style.scrollSnapType;
+            carousel.style.scrollSnapType = "none";
+            if (isVertical(carousel)) {
+              carousel.scrollLeft = 0;
+              carousel.scrollTop = verticalScrollTarget(carousel, activeSlide);
+            } else if (isRTL(carousel)) {
+              carousel.scrollTop = 0;
+              scrollTo(carousel, ceilingWidth(activeSlide) * activeIndex, 0);
+            } else {
+              carousel.scrollTop = 0;
+              carousel.scrollLeft = activeSlide.offsetLeft;
+            }
+            carousel.style.scrollSnapType = prevSnap;
+          }
           updateCarousel(carousel, true);
         }
         delete mutation.target.toggleModal;
@@ -2043,24 +2181,7 @@
         }
         updateCarousel(content);
         el.dataset.ready = true;
-        if (el.matches(".n-carousel--auto-slide")) {
-          let auto_delay =
-            (parseFloat(el.dataset.interval) * 1000 || default_interval) +
-            (parseFloat(el.dataset.duration) * 1000 || default_duration);
-          let carouselTimeout = () => {
-            if (isElementInViewport(content)) {
-              slideNext(content);
-            }
-            content.nCarouselTimeout = setTimeout(carouselTimeout, auto_delay);
-          };
-          content.nCarouselTimeout = setTimeout(
-            carouselTimeout,
-            parseFloat(el.dataset.interval) * 1000 || default_interval
-          );
-          content.addEventListener("pointerenter", () =>
-            clearTimeout(content.nCarouselTimeout)
-          );
-        }
+        syncAutoSlide(el, content);
         el.dataset.platform = navigator.platform; // iPhone doesn't support full screen, Windows scroll works differently
       });
       content.nCarouselUpdate = updateCarousel;
